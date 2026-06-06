@@ -1,0 +1,836 @@
+// chuks_viz — Rich, interactive visualizations for Chuks notebooks.
+//
+// Emits Vega-Lite v5 specs as Jupyter MIME bundles so charts render
+// inline in VS Code notebooks (with zoom, pan, tooltips, selection).
+// Outside the kernel, `.toHtml()` / `.toSpec()` let you embed the chart
+// anywhere or save it to disk.
+//
+// Quick start (raw arrays):
+//   import { Chart } from "pkg/chuks_viz"
+//
+//   Chart.bar(
+    //     ["Manhattan", "Brooklyn", "Queens", "Bronx", "Staten Island"],
+    //     [21661.0, 20104.0, 5666.0, 1091.0, 373.0],
+    //     "Listings by borough"
+    //   ).display()
+//
+// With a polars DataFrame:
+//   import { Polars, DataFrame } from "pkg/chuks_polars"
+//   import { Chart } from "pkg/chuks_viz"
+//
+//   const pl = new Polars("./chuks_packages/chuks_polars/shim")
+//   const df = pl.readCsv("./data/airbnb.csv")
+//   const g  = df.groupBy("neighbourhood_group", "id:count")
+//                .sortBy("id_count", "1")
+//   Chart.fromDataFrame(g)
+//        .mark("bar")
+//        .x("neighbourhood_group", "nominal")
+//        .y("id_count", "quantitative")
+//        .title("Listings by NYC borough")
+//        .display()
+//
+// MIME marker: each cell prints one `\u001d__CHUKS_MIME__{...}` line. The
+// Chuks Jupyter kernel intercepts it and forwards as an IOPub
+// `display_data` message. Outside the kernel the line is harmless text.
+
+const CHUKS_MIME_MARKER: string = "\u001d__CHUKS_MIME__"
+const VEGALITE_MIME: string = "application/vnd.vegalite.v5+json"
+const VEGALITE_CDN_VEGA: string = "https://cdn.jsdelivr.net/npm/vega@5"
+const VEGALITE_CDN_VL: string = "https://cdn.jsdelivr.net/npm/vega-lite@5"
+const VEGALITE_CDN_EMBED: string = "https://cdn.jsdelivr.net/npm/vega-embed@6"
+
+// Row-count guardrail. Interactive Vega-Lite charts inline every row
+// into the JSON spec, then the browser renders one SVG node per
+// datum. Beyond ~10k rows the spec blows past Jupyter's display_data
+// size limits (silent blank cell) and the browser stutters on the
+// resulting DOM. Altair throws at 5k by default; we err a little more
+// generous and tell the user exactly how to fix it.
+const CHUKS_VIZ_MAX_ROWS: int = 10000
+
+// Forward declaration so Chart can reference DataFrame without importing
+// chuks_polars (keeps chuks_viz dependency-free).
+//
+// We accept any object that exposes the same surface used here:
+//   columns(): []string
+//   height(): int
+//   get(col: string, row: int): string
+//
+// A small `DataFrameLike` interface keeps the typechecker happy without
+// pulling chuks_polars in as a hard dep.
+export class DataFrameLike {
+    public columns(): []string {
+        return []
+    }
+    public height(): int {
+        return 0
+    }
+    public get(col: string, row: int): string {
+        return ""
+    }
+}
+
+export class Chart {
+
+    var _mark: string
+    var _title: string
+    var _width: int
+    var _height: int
+    var _xField: string
+    var _xType: string
+    var _xTitle: string
+    var _yField: string
+    var _yType: string
+    var _yTitle: string
+    var _colorField: string
+    var _colorType: string
+    var _sizeField: string
+    var _sizeType: string
+    var _tooltip: bool
+    var _interactive: bool
+    var _binX: bool
+    var _binMaxBins: int
+    var _aggregateY: string
+    var _scheme: string
+    var _data: []any
+    var _columnsCache: []string
+    var _allowLarge: bool
+
+    constructor() {
+        this._mark = "bar"
+        this._title = ""
+        this._width = 0
+        this._height = 0
+        this._xField = ""
+        this._xType = "nominal"
+        this._xTitle = ""
+        this._yField = ""
+        this._yType = "quantitative"
+        this._yTitle = ""
+        this._colorField = ""
+        this._colorType = "nominal"
+        this._sizeField = ""
+        this._sizeType = "quantitative"
+        this._tooltip = true
+        this._interactive = true
+        this._binX = false
+        this._binMaxBins = 30
+        this._aggregateY = ""
+        this._scheme = ""
+        this._data = []
+        this._columnsCache = []
+        this._allowLarge = false
+    }
+
+    // ── Fluent builder ─────────────────────────────────────────────
+
+    public mark(kind: string): Chart {
+        this._mark = kind
+        return this
+    }
+
+    public title(t: string): Chart {
+        this._title = t
+        return this
+    }
+
+    public size(w: int, h: int): Chart {
+        this._width = w
+        this._height = h
+        return this
+    }
+
+    public x(field: string, type: string): Chart {
+        this._xField = field
+        if (type != "") { this._xType = type }
+        return this
+    }
+
+    public xTitle(t: string): Chart {
+        this._xTitle = t
+        return this
+    }
+
+    public y(field: string, type: string): Chart {
+        this._yField = field
+        if (type != "") { this._yType = type }
+        return this
+    }
+
+    public yTitle(t: string): Chart {
+        this._yTitle = t
+        return this
+    }
+
+    public color(field: string, type: string): Chart {
+        this._colorField = field
+        if (type != "") { this._colorType = type }
+        return this
+    }
+
+    public sizeBy(field: string, type: string): Chart {
+        this._sizeField = field
+        if (type != "") { this._sizeType = type }
+        return this
+    }
+
+    public colorScheme(scheme: string): Chart {
+        this._scheme = scheme
+        return this
+    }
+
+    public tooltip(on: bool): Chart {
+        this._tooltip = on
+        return this
+    }
+
+    public interactive(on: bool): Chart {
+        this._interactive = on
+        return this
+    }
+
+    public binX(maxBins: int): Chart {
+        this._binX = true
+        if (maxBins > 0) { this._binMaxBins = maxBins }
+        return this
+    }
+
+    public aggregateY(op: string): Chart {
+        this._aggregateY = op
+        return this
+    }
+
+    // ── Data ───────────────────────────────────────────────────────
+
+    /*
+     Provide the data rows directly. Each row is a map { col: value }.
+     Values may be string, int, float, or bool. Missing keys are null.
+     */
+    public data(rows: []any, columns: []string): Chart {
+        this._data = rows
+        this._columnsCache = columns
+        return this
+    }
+
+    /*
+     Pull rows from a chuks_polars DataFrame (or any object exposing
+     `columns()/height()/get(col, row)`). Cells are auto-converted to
+     floats when the value parses as a number, else kept as strings.
+     */
+    public static fromDataFrame(df: any): Chart {
+        const c: Chart = new Chart()
+        c._loadFromDataFrame(df)
+        return c
+    }
+
+    private _loadFromDataFrame(df: any): void {
+        const cols: []string = df.columns()
+        const n: int = df.height()
+        this._columnsCache = cols
+        const rows: []any = []
+        var ri: int = 0
+        while (ri < n) {
+            const row: any = {}
+            var ci: int = 0
+            while (ci < cols.length) {
+                const cell: string = df.get(cols[ci], ri)
+                row[cols[ci]] = Chart._coerce(cell)
+                ci = ci + 1
+            }
+            rows.push(row)
+            ri = ri + 1
+        }
+        this._data = rows
+    }
+
+    private static _coerce(cell: string): any {
+        if (cell == "") { return null }
+        if (cell == "true") { return true }
+        if (cell == "false") { return false }
+        // Try float first (covers ints too).
+        const f: float = float(cell)
+        // float("abc") in chuks returns 0.0 — detect by scanning chars.
+        if (Chart._looksNumeric(cell)) { return f }
+        return cell
+    }
+
+    private static _looksNumeric(s: string): bool {
+        if (s.length == 0) { return false }
+        var i: int = 0
+        var seenDigit: bool = false
+        var seenDot: bool = false
+        while (i < s.length) {
+            const ch: string = s.substring(i, i + 1)
+            if (i == 0 && (ch == "-" || ch == "+")) {
+                i = i + 1
+                continue
+            }
+            if (ch == ".") {
+                if (seenDot) { return false }
+                seenDot = true
+                i = i + 1
+                continue
+            }
+            if (ch >= "0" && ch <= "9") {
+                seenDigit = true
+                i = i + 1
+                continue
+            }
+            // Allow scientific notation: 1e6, 1.5e-3
+            if ((ch == "e" || ch == "E") && seenDigit && i + 1 < s.length) {
+                i = i + 1
+                const next: string = s.substring(i, i + 1)
+                if (next == "+" || next == "-") { i = i + 1 }
+                continue
+            }
+            return false
+        }
+        return seenDigit
+    }
+
+    // ── Output ─────────────────────────────────────────────────────
+
+    /*
+     Build the Vega-Lite v5 spec for this chart and return it as a JSON
+     string. Useful for saving with `fs.writeFile` or embedding in HTML.
+     */
+    public toSpec(): string {
+        this._enforceRowLimit()
+        return this._buildSpec()
+    }
+
+    /*
+     Opt out of the row-count guardrail. Use sparingly — large
+     interactive charts can freeze the browser and Jupyter may
+     silently drop the display message. Prefer `df.sampleN(n, seed)`
+     or aggregation (`Chart.heatmap`, `Chart.hist`, `.binX()`) when
+     possible.
+     */
+    public allowLargeData(): Chart {
+        this._allowLarge = true
+        return this
+    }
+
+    private _enforceRowLimit(): void {
+        if (this._allowLarge) { return }
+        if (this._data.length <= CHUKS_VIZ_MAX_ROWS) { return }
+        const msg: string =
+        "chuks_viz: chart data too large (" + string(this._data.length) +
+            " rows; limit is " + string(CHUKS_VIZ_MAX_ROWS) + ").\n" +
+        "  Interactive Vega-Lite charts inline every row into the spec,\n" +
+        "  which exceeds Jupyter's display_data size and the browser\n" +
+        "  cannot render that many SVG points smoothly.\n" +
+        "  Fix:\n" +
+        "    - Sample first:   df.sampleN(5000, 42)\n" +
+        "    - Aggregate:      Chart.hist(...) / Chart.heatmap(...) / .binX(50)\n" +
+        "    - Override (advanced): chart.allowLargeData().display()"
+        throw new Error(msg)
+    }
+
+    /*
+     Build a self-contained HTML page that renders the chart via
+     vega-embed. Suitable for offline viewing or static export.
+     */
+    public toHtml(): string {
+        this._enforceRowLimit()
+        const spec: string = this._buildSpec()
+        var html: string = "<!doctype html><html><head><meta charset=\"utf-8\">"
+        html = html + "<title>" + Chart._htmlEscape(this._title) + "</title>"
+        html = html + "<script src=\"" + VEGALITE_CDN_VEGA + "\"></script>"
+        html = html + "<script src=\"" + VEGALITE_CDN_VL + "\"></script>"
+        html = html + "<script src=\"" + VEGALITE_CDN_EMBED + "\"></script>"
+        html = html + "</head><body><div id=\"chart\"></div>"
+        html = html + "<script>vegaEmbed('#chart', " + spec + ", {actions: true});</script>"
+        html = html + "</body></html>"
+        return html
+    }
+
+    /*
+     Save the chart as a self-contained HTML file. Returns the path.
+     Note: chuks_viz keeps zero std/* dependencies; pass `toHtml()` to
+     your own fs writer instead:
+     import { fs } from "std/fs"
+     fs.writeFile("chart.html", chart.toHtml())
+     */
+    public save(path: string): string {
+        throw new Error("chuks_viz: use `fs.writeFile(path, chart.toHtml())` from std/fs in your own code — chuks_viz is std-free for tighter permissions")
+    }
+
+    /*
+     Emit a Jupyter MIME bundle so the chart renders inline in a
+     notebook cell. Outside the kernel the marker line is benign.
+     */
+    public display(): void {
+        this._enforceRowLimit()
+        const spec: string = this._buildSpec()
+        const htmlFallback: string = this._buildInlineHtml(spec)
+        const text: string = "<Chart mark=" + this._mark + " title=" + this._title + ">"
+        var bundle: string = "{"
+            bundle = bundle + "\"" + VEGALITE_MIME + "\":" + spec
+            bundle = bundle + ",\"text/html\":\"" + Chart._jsonEscape(htmlFallback) + "\""
+            bundle = bundle + ",\"text/plain\":\"" + Chart._jsonEscape(text) + "\""
+            bundle = bundle + "}"
+        println(CHUKS_MIME_MARKER + bundle)
+    }
+
+    // ── Spec builder ───────────────────────────────────────────────
+
+    private _buildSpec(): string {
+        var s: string = "{"
+            s = s + "\"$schema\":\"https://vega.github.io/schema/vega-lite/v5.json\""
+            if (this._title != "") {
+                s = s + ",\"title\":\"" + Chart._jsonEscape(this._title) + "\""
+            }
+            // Use numeric pixel defaults rather than "container". In Jupyter /
+            // VS Code notebook iframes the parent has no measured width when
+            // Vega-Lite first renders, so "container" collapses to 0px and the
+            // user sees only the action-menu dot.
+            if (this._width > 0) {
+                s = s + ",\"width\":" + string(this._width)
+            } else {
+                s = s + ",\"width\":600"
+            }
+            if (this._height > 0) {
+                s = s + ",\"height\":" + string(this._height)
+            } else {
+                s = s + ",\"height\":400"
+            }
+            s = s + ",\"data\":{\"values\":" + this._encodeData() + "}"
+
+            // Special handling for histograms — Vega-Lite wants bin on x and
+            // count() on y. The user only needs to provide an x field.
+            var markName: string = this._mark
+            var binnedHist: bool = false
+            if (markName == "hist" || markName == "histogram") {
+                markName = "bar"
+                binnedHist = true
+            }
+            if (markName == "scatter") { markName = "point" }
+            if (markName == "density") {
+                // Use a kde transform layered on a line mark.
+                return this._buildDensitySpec(s)
+            }
+
+            s = s + ",\"mark\":" + this._encodeMark(markName)
+            s = s + ",\"encoding\":{"
+                var firstEnc: bool = true
+                if (this._xField != "") {
+                    s = s + Chart._encField("x", this._xField, this._xType, this._xTitle, binnedHist, this._binMaxBins, "")
+                    firstEnc = false
+                }
+                if (this._yField != "" || binnedHist) {
+                    if (!firstEnc) { s = s + "," }
+                    if (binnedHist) {
+                        s = s + "\"y\":{\"aggregate\":\"count\",\"type\":\"quantitative\""
+                            if (this._yTitle != "") {
+                                s = s + ",\"title\":\"" + Chart._jsonEscape(this._yTitle) + "\""
+                            }
+                            s = s + "}"
+                    } else {
+                        s = s + Chart._encField("y", this._yField, this._yType, this._yTitle, false, 0, this._aggregateY)
+                    }
+                    firstEnc = false
+                }
+                if (this._colorField != "") {
+                    if (!firstEnc) { s = s + "," }
+                    s = s + "\"color\":{\"field\":\"" + Chart._jsonEscape(this._colorField) + "\",\"type\":\"" + this._colorType + "\""
+                        if (this._scheme != "") {
+                            s = s + ",\"scale\":{\"scheme\":\"" + Chart._jsonEscape(this._scheme) + "\"}"
+                        }
+                        s = s + "}"
+                    firstEnc = false
+                }
+                if (this._sizeField != "") {
+                    if (!firstEnc) { s = s + "," }
+                    s = s + "\"size\":{\"field\":\"" + Chart._jsonEscape(this._sizeField) + "\",\"type\":\"" + this._sizeType + "\"}"
+                    firstEnc = false
+                }
+                if (this._tooltip && this._columnsCache.length > 0) {
+                    if (!firstEnc) { s = s + "," }
+                    // Tooltip only references columns we actually emit
+                    // in the data array (see `_encodeData`/`_usedFields`).
+                    const tipCols: []string = this._usedFields()
+                    s = s + "\"tooltip\":["
+                        var ti: int = 0
+                        while (ti < tipCols.length) {
+                            if (ti > 0) { s = s + "," }
+                            s = s + "{\"field\":\"" + Chart._jsonEscape(tipCols[ti]) + "\"}"
+                            ti = ti + 1
+                        }
+                        s = s + "]"
+                }
+                s = s + "}"
+            if (this._interactive) {
+                // Only enable pan/zoom when both axes are continuous —
+                // panning a nominal/ordinal axis produces nonsensical scales.
+                const xCont: bool = this._xType == "quantitative" || this._xType == "temporal"
+                const yCont: bool = this._yType == "quantitative" || this._yType == "temporal"
+                if (xCont && yCont) {
+                    // Vega-Lite v5: `params` replaces the deprecated `selection`.
+                    s = s + ",\"params\":[{\"name\":\"grid\",\"select\":\"interval\",\"bind\":\"scales\"}]"
+                }
+            }
+            s = s + "}"
+        return s
+    }
+
+    private _buildDensitySpec(prefix: string): string {
+        var s: string = prefix
+        s = s + ",\"transform\":[{\"density\":\"" + Chart._jsonEscape(this._xField) + "\",\"as\":[\"value\",\"density\"]}]"
+        s = s + ",\"mark\":\"area\""
+        s = s + ",\"encoding\":{"
+            s = s + "\"x\":{\"field\":\"value\",\"type\":\"quantitative\",\"title\":\"" + Chart._jsonEscape(this._xField) + "\"}"
+            s = s + ",\"y\":{\"field\":\"density\",\"type\":\"quantitative\"}"
+            if (this._colorField != "") {
+                s = s + ",\"color\":{\"field\":\"" + Chart._jsonEscape(this._colorField) + "\",\"type\":\"" + this._colorType + "\"}"
+            }
+            s = s + "}}"
+    return s
+}
+
+private _encodeMark(kind: string): string {
+    // Most marks accept a string short-form. We use object form so we
+    // can attach options consistently.
+    var m: string = "{\"type\":\"" + Chart._jsonEscape(kind) + "\""
+        if (kind == "bar") {
+            m = m + ",\"cornerRadiusEnd\":2"
+        } else if (kind == "point" || kind == "circle") {
+            m = m + ",\"filled\":true,\"size\":60,\"opacity\":0.75"
+        } else if (kind == "line") {
+            m = m + ",\"point\":true"
+        } else if (kind == "area") {
+            m = m + ",\"opacity\":0.7"
+        }
+        m = m + ",\"tooltip\":" + (this._tooltip ? "true" : "false")
+        m = m + "}"
+    return m
+}
+
+private static _encField(
+    channel: string,
+    field: string,
+    type: string,
+    title: string,
+    bin: bool,
+    maxBins: int,
+    aggregate: string
+): string {
+    var s: string = "\"" + channel + "\":{\"field\":\"" + Chart._jsonEscape(field) + "\",\"type\":\"" + type + "\""
+        if (bin) {
+            s = s + ",\"bin\":{\"maxbins\":" + string(maxBins) + "}"
+        }
+        if (aggregate != "") {
+            s = s + ",\"aggregate\":\"" + Chart._jsonEscape(aggregate) + "\""
+        }
+        if (title != "") {
+            s = s + ",\"title\":\"" + Chart._jsonEscape(title) + "\""
+        }
+        s = s + "}"
+    return s
+}
+
+private _encodeData(): string {
+    // Project to only the columns this chart actually references. For
+    // a DataFrame loaded via `Chart.fromDataFrame(df)`, the cache holds
+    // every column of the source CSV \u2014 inlining them all blows the
+    // MIME bundle past VS Code's notebook size limit (~1 MB) and the
+    // cell renders blank.
+    const cols: []string = this._usedFields()
+    var out: string = "["
+        var ri: int = 0
+        while (ri < this._data.length) {
+            if (ri > 0) { out = out + "," }
+            const row: any = this._data[ri]
+            out = out + Chart._encodeRow(row, cols)
+            ri = ri + 1
+        }
+        return out + "]"
+}
+
+private _usedFields(): []string {
+    const used: []string = []
+    const seen: any = {}
+    const candidates: []string = [this._xField, this._yField, this._colorField, this._sizeField]
+    var i: int = 0
+    while (i < candidates.length) {
+        const f: string = candidates[i]
+        if (f != "" && seen[f] != true) {
+            seen[f] = true
+            used.push(f)
+        }
+        i = i + 1
+    }
+    if (used.length == 0) { return this._columnsCache }
+    return used
+}
+
+private static _encodeRow(row: any, cols: []string): string {
+    var out: string = "{"
+        var i: int = 0
+        var first: bool = true
+        while (i < cols.length) {
+            const k: string = cols[i]
+            const v: any = row[k]
+            if (v == null) {
+                i = i + 1
+                continue
+            }
+            if (!first) { out = out + "," }
+            first = false
+            out = out + "\"" + Chart._jsonEscape(k) + "\":" + Chart._encodeValue(v)
+            i = i + 1
+        }
+        return out + "}"
+}
+
+private static _encodeValue(v: any): string {
+    if (v == null) { return "null" }
+    if (typeof(v) == "string") { return "\"" + Chart._jsonEscape(v) + "\"" }
+    if (typeof(v) == "bool") { return v ? "true" : "false" }
+    if (typeof(v) == "int") { return string(v) }
+    if (typeof(v) == "float") { return string(v) }
+    return "\"" + Chart._jsonEscape(string(v)) + "\""
+}
+
+private _buildInlineHtml(spec: string): string {
+    // Self-contained HTML that loads vega-embed from CDN and renders
+    // the chart into a unique div. Used as text/html MIME fallback
+    // when the renderer doesn't understand vega-lite directly.
+    const id: string = "chuks-viz-" + string(Chart._counter())
+    var h: string = "<div id=\"" + id + "\" style=\"width:100%;min-height:300px\"></div>"
+    h = h + "<script>"
+    h = h + "(function(){"
+            h = h + "function go(){vegaEmbed('#" + id + "'," + spec + ",{actions:true});}"
+            h = h + "if(window.vegaEmbed){go();return;}"
+            h = h + "var s=document.createElement('script');s.src='" + VEGALITE_CDN_EMBED + "';s.onload=function(){"
+                h = h + "var s2=document.createElement('script');s2.src='" + VEGALITE_CDN_VL + "';s2.onload=function(){"
+                    h = h + "var s3=document.createElement('script');s3.src='" + VEGALITE_CDN_VEGA + "';s3.onload=go;document.head.appendChild(s3);"
+                    h = h + "};document.head.appendChild(s2);};document.head.appendChild(s);"
+            h = h + "})();"
+    h = h + "</script>"
+    return h
+}
+
+// ── Static convenience constructors ────────────────────────────
+
+/*
+ Bar chart from parallel arrays of categorical labels and numeric values.
+ */
+public static bar(labels: []string, values: []float, title: string): Chart {
+    const c: Chart = new Chart()
+    c._mark = "bar"
+    c._title = title
+    c._xField = "label"
+    c._xType = "nominal"
+    c._yField = "value"
+    c._yType = "quantitative"
+    c._columnsCache = ["label", "value"]
+    c._data = Chart._zipLabelValue(labels, values)
+    return c
+}
+
+/*
+ Line chart from parallel arrays. `xType` is one of
+ "nominal" | "ordinal" | "quantitative" | "temporal".
+ */
+public static line(xs: []any, ys: []float, title: string, xType: string): Chart {
+    const c: Chart = new Chart()
+    c._mark = "line"
+    c._title = title
+    c._xField = "x"
+    c._xType = xType == "" ? "quantitative" : xType
+    c._yField = "y"
+    c._yType = "quantitative"
+    c._columnsCache = ["x", "y"]
+    c._data = Chart._zipXY(xs, ys)
+    return c
+}
+
+public static scatter(xs: []float, ys: []float, title: string): Chart {
+    const c: Chart = new Chart()
+    c._mark = "point"
+    c._title = title
+    c._xField = "x"
+    c._xType = "quantitative"
+    c._yField = "y"
+    c._yType = "quantitative"
+    c._columnsCache = ["x", "y"]
+    const xsAny: []any = []
+    var i: int = 0
+    while (i < xs.length) { xsAny.push(xs[i]); i = i + 1 }
+    c._data = Chart._zipXY(xsAny, ys)
+    return c
+}
+
+public static area(xs: []any, ys: []float, title: string, xType: string): Chart {
+    const c: Chart = Chart.line(xs, ys, title, xType)
+    c._mark = "area"
+    return c
+}
+
+/*
+ Histogram of a numeric column. `bins` of 0 lets Vega-Lite pick.
+ */
+public static hist(values: []float, title: string, bins: int): Chart {
+    const c: Chart = new Chart()
+    c._mark = "hist"
+    c._title = title
+    c._xField = "value"
+    c._xType = "quantitative"
+    c._binX = true
+    if (bins > 0) { c._binMaxBins = bins }
+    c._columnsCache = ["value"]
+    const rows: []any = []
+    var i: int = 0
+    while (i < values.length) {
+        const row: any = {}
+        row["value"] = values[i]
+        rows.push(row)
+        i = i + 1
+    }
+    c._data = rows
+    return c
+}
+
+public static density(values: []float, title: string): Chart {
+    const c: Chart = Chart.hist(values, title, 0)
+    c._mark = "density"
+    c._binX = false
+    return c
+}
+
+public static pie(labels: []string, values: []float, title: string): Chart {
+    const c: Chart = new Chart()
+    c._mark = "arc"
+    c._title = title
+    c._colorField = "label"
+    c._colorType = "nominal"
+    c._yField = "value"
+    c._yType = "quantitative"
+    c._aggregateY = ""
+    c._columnsCache = ["label", "value"]
+    c._data = Chart._zipLabelValue(labels, values)
+    c._xField = ""
+    return c
+}
+
+/*
+ Box plot of a numeric column, optionally grouped by a categorical
+ column. Pass an empty groups array for an ungrouped boxplot.
+ */
+public static boxplot(groups: []string, values: []float, title: string): Chart {
+    const c: Chart = new Chart()
+    c._mark = "boxplot"
+    c._title = title
+    c._yField = "value"
+    c._yType = "quantitative"
+    const rows: []any = []
+    var i: int = 0
+    const hasGroups: bool = groups.length == values.length && groups.length > 0
+    if (hasGroups) {
+        c._xField = "group"
+        c._xType = "nominal"
+        c._columnsCache = ["group", "value"]
+    } else {
+        c._columnsCache = ["value"]
+    }
+    while (i < values.length) {
+        const row: any = {}
+        if (hasGroups) { row["group"] = groups[i] }
+        row["value"] = values[i]
+        rows.push(row)
+        i = i + 1
+    }
+    c._data = rows
+    return c
+}
+
+/*
+ Heatmap from three parallel arrays: x category, y category,
+ numeric weight.
+ */
+public static heatmap(xs: []string, ys: []string, values: []float, title: string): Chart {
+    const c: Chart = new Chart()
+    c._mark = "rect"
+    c._title = title
+    c._xField = "x"
+    c._xType = "nominal"
+    c._yField = "y"
+    c._yType = "nominal"
+    c._colorField = "value"
+    c._colorType = "quantitative"
+    c._scheme = "viridis"
+    c._columnsCache = ["x", "y", "value"]
+    // Heatmaps use band scales on both axes; without explicit
+    // dimensions Vega-Lite cannot derive a size from `"container"`
+    // and the chart collapses to zero pixels. Pick a sensible
+    // default the user can override via `.size(w, h)`.
+    c._width = 500
+    c._height = 320
+    const n: int = values.length
+    const rows: []any = []
+    var i: int = 0
+    while (i < n) {
+        const row: any = {}
+        row["x"] = xs[i]
+        row["y"] = ys[i]
+        row["value"] = values[i]
+        rows.push(row)
+        i = i + 1
+    }
+    c._data = rows
+    return c
+}
+
+// ── Helpers ────────────────────────────────────────────────────
+
+private static _zipLabelValue(labels: []string, values: []float): []any {
+    const out: []any = []
+    const n: int = labels.length < values.length ? labels.length : values.length
+    var i: int = 0
+    while (i < n) {
+        const row: any = {}
+        row["label"] = labels[i]
+        row["value"] = values[i]
+        out.push(row)
+        i = i + 1
+    }
+    return out
+}
+
+private static _zipXY(xs: []any, ys: []float): []any {
+    const out: []any = []
+    const n: int = xs.length < ys.length ? xs.length : ys.length
+    var i: int = 0
+    while (i < n) {
+        const row: any = {}
+        row["x"] = xs[i]
+        row["y"] = ys[i]
+        out.push(row)
+        i = i + 1
+    }
+    return out
+}
+
+private static _counterValue: int = 0
+private static _counter(): int {
+    Chart._counterValue = Chart._counterValue + 1
+    return Chart._counterValue
+}
+
+private static _jsonEscape(s: string): string {
+    var out: string = s.replaceAll("\\", "\\\\")
+    out = out.replaceAll("\"", "\\\"")
+    out = out.replaceAll("\n", "\\n")
+    out = out.replaceAll("\r", "\\r")
+    out = out.replaceAll("\t", "\\t")
+    return out
+}
+
+private static _htmlEscape(s: string): string {
+    var out: string = s.replaceAll("&", "&amp;")
+    out = out.replaceAll("<", "&lt;")
+    out = out.replaceAll(">", "&gt;")
+    out = out.replaceAll("\"", "&quot;")
+    return out
+}
+}

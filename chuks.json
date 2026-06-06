@@ -1,0 +1,11 @@
+{
+  "name": "@chuks/viz",
+  "version": "0.1.0",
+  "description": "Rich, interactive visualizations for Chuks notebooks. Emits Vega-Lite v5 specs (the same engine behind Altair / Observable Plot) as Jupyter MIME bundles, so charts render inline in VS Code notebooks with zoom, pan, tooltips, and selection. Works with raw arrays or chuks_polars DataFrames.",
+  "entry": "src/index.chuks",
+  "author": "Chuks Team",
+  "license": "MIT",
+  "keywords": ["chart", "visualization", "vega-lite", "plot", "jupyter", "notebook", "dataframe"],
+  "repository": "https://github.com/chuks-lang/chuks_viz",
+  "dependencies": {}
+}
